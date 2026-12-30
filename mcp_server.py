@@ -4,17 +4,19 @@ MCP Server: Category-aware web search, website scraping, and date/time tools.
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
 import pathlib
 import re
+import socket
 import sys
 import time
 import unicodedata
 from datetime import datetime, timezone, timedelta
 from typing import Callable, Any, Dict, Optional, Awaitable, List, Union, TypeVar, Type
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -34,6 +36,125 @@ from starlette.middleware.cors import CORSMiddleware
 class MCPServerError(Exception):
     """Base exception class for MCP Server errors."""
     pass
+
+
+# --- SSRF Guard for arbitrary fetched URLs (does NOT restrict SEARXNG_ENGINE_API_BASE_URL) ---
+# Adapted from WIMP v0.3.0-alpha.1 (https://github.com/DheelepN/wimp, MIT OR Apache-2.0).
+_SSRF_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_SSRF_BLOCKED_HOSTS = frozenset({"localhost", "localhost.localdomain", "ip6-localhost"})
+_SSRF_MAX_REDIRECTS = 5
+
+
+def _looks_obfuscated_ipv4(host: str) -> bool:
+    parts = host.split(".")
+    if all(p and (p.isdigit() or p.lower().startswith("0x")) for p in parts):
+        if len(parts) != 4:
+            return True
+        if any(p.lower().startswith("0x") or (len(p) > 1 and p.startswith("0")) for p in parts):
+            return True
+    return False
+
+
+def _is_disallowed_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    """Strict public-IP allowlist (blocks non-public IPv4 and non-2000::/3 / special IPv6)."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_disallowed_ip(ip.ipv4_mapped)
+        raw_b = ip.packed
+        s0 = int.from_bytes(raw_b[0:2], "big")
+        s1 = int.from_bytes(raw_b[2:4], "big")
+        s2 = int.from_bytes(raw_b[4:6], "big")
+        not_global_unicast = (s0 & 0xE000) != 0x2000
+        is_special_2001 = s0 == 0x2001 and (
+            s1 == 0x0DB8
+            or s1 == 0x0000
+            or (s1 == 0x0002 and s2 == 0)
+            or (s1 & 0xFFF0) == 0x0010
+        )
+        return (
+            ip.is_loopback
+            or ip.is_unspecified
+            or ip.is_multicast
+            or not_global_unicast
+            or is_special_2001
+            or s0 == 0x2002
+        )
+    a, b, c = ip.packed[0], ip.packed[1], ip.packed[2]
+    return (
+        a == 0
+        or a == 10
+        or (a == 100 and 64 <= b <= 127)
+        or a == 127
+        or (a == 169 and b == 254)
+        or (a == 172 and 16 <= b <= 31)
+        or (a == 192 and b == 0 and c in (0, 2))
+        or (a == 192 and b == 168)
+        or (a == 198 and b in (18, 19))
+        or (a == 198 and b == 51 and c == 100)
+        or (a == 203 and b == 0 and c == 113)
+        or a >= 224
+    )
+
+
+def _validate_public_url(url: str) -> None:
+    """Validate scheme, syntax, DNS resolution, and strict public-IP allowlist."""
+    if not url or any(ord(c) <= 0x20 or ord(c) == 0x7F or c == "\\" for c in url):
+        raise MCPServerError("Blocked URL: disallowed whitespace, control character, or backslash")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise MCPServerError(f"Blocked URL: only http/https allowed (got '{parsed.scheme or 'none'}')")
+    if "@" in parsed.netloc:
+        raise MCPServerError("Blocked URL: userinfo '@' is not allowed")
+    host = parsed.hostname
+    if not host:
+        raise MCPServerError("Blocked URL: missing host")
+    if os.environ.get("MCP_SEARXNG_ALLOW_PRIVATE_URLS"):
+        return
+    clean = host.lower().rstrip(".")
+    if not clean or "%" in clean:
+        raise MCPServerError("Blocked URL: malformed host or IPv6 zone identifier")
+    if clean in _SSRF_BLOCKED_HOSTS or clean.endswith((".localhost", ".local", ".internal")):
+        raise MCPServerError("Blocked URL: localhost/internal domain is not allowed")
+    if _looks_obfuscated_ipv4(clean):
+        raise MCPServerError("Blocked URL: obfuscated IPv4 notation is not allowed")
+    try:
+        ip_literal = ipaddress.ip_address(clean)
+        addrs = [str(ip_literal)]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(clean, None)
+        except OSError as exc:
+            raise MCPServerError(f"Blocked URL: could not resolve host '{host}': {exc}") from exc
+        addrs = [str(sa[0]) for _, _, _, _, sa in infos]
+    if not addrs:
+        raise MCPServerError(f"Blocked URL: host '{host}' resolved to no addresses")
+    for ip_str in addrs:
+        if "%" in ip_str:
+            raise MCPServerError(f"Blocked URL: scoped address '{ip_str}' is not allowed")
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise MCPServerError(f"Blocked URL: unparseable resolved IP '{ip_str}'") from exc
+        if _is_disallowed_ip(ip_obj):
+            raise MCPServerError(f"Blocked URL: non-public IP '{ip_obj}' is not allowed")
+
+
+async def _safe_get_public(
+    client: httpx.AsyncClient, url: str, *, timeout: float
+) -> httpx.Response:
+    """GET a public URL with SSRF validation on the initial target and every redirect hop."""
+    current = url
+    for _ in range(_SSRF_MAX_REDIRECTS + 1):
+        _validate_public_url(current)
+        resp = await client.get(current, timeout=timeout, follow_redirects=False)
+        if resp.status_code in _SSRF_REDIRECT_STATUSES:
+            location = resp.headers.get("location")
+            if not location:
+                raise MCPServerError(f"Redirect ({resp.status_code}) missing Location header")
+            current = urljoin(current, location)
+            continue
+        return resp
+    raise MCPServerError(f"Blocked URL: too many redirects (>{_SSRF_MAX_REDIRECTS})")
 
 class ConfigurationError(MCPServerError):
     """Raised when there's an issue with configuration values."""
@@ -248,7 +369,7 @@ class HelperFunctions:
         # Try to get content from the website
         try:
             url_to_fetch = HelperFunctions._modify_reddit_url(url)
-            response = await client.get(url_to_fetch, timeout=valves.SCRAPING_TIMEOUT)
+            response = await _safe_get_public(client, url_to_fetch, timeout=valves.SCRAPING_TIMEOUT)
             response.raise_for_status()
             html_content = response.text
             raw_content = response.content
@@ -754,7 +875,7 @@ class Tools:
         html_content = ""
         try:
             url_to_fetch = HelperFunctions._modify_reddit_url(url)
-            response_site = await self.client.get(url_to_fetch, timeout=120)
+            response_site = await _safe_get_public(self.client, url_to_fetch, timeout=120)
             response_site.raise_for_status()
             html_content = response_site.text
 
